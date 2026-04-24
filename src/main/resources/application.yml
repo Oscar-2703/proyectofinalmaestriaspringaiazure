@@ -5,21 +5,17 @@ spring:
     active: default
 
   ai:
-    vertex:
-      ai:
-        gemini:
-          project-id: proyectofinalmaestria-493719
-          location: us-central1
-          chat.options.model: gemini-2.5-flash
-        embedding:
-          project-id: proyectofinalmaestria-493719
-          location: us-central1
+    azure.openai:
+      endpoint: https://proyectomaestriaa.openai.azure.com/
+      api-key: ${SPRING_AI_AZURE_OPENAI_API_KEY}
+      embedding.options.deployment-name: text-embedding-3-small
     vectorstore:
       mongodb:
-        initialize-schema: true
+        initialize-schema: false
         collection-name: hscodes
+    model.embedding: none
 
   data:
     mongodb:
-      uri: ${MONGODB_URI}
+      uri: ${SPRING_DATA_MONGODB_ATLAS_URI}
       database: proyectomaestria

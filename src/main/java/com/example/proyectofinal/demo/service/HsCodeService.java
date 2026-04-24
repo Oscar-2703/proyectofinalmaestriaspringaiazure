@@ -23,6 +23,8 @@ import org.springframework.stereotype.Service;
 import com.opencsv.CSVReader;
 
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @Service
 public class HsCodeService {
@@ -38,79 +40,91 @@ public class HsCodeService {
 
     public void index(String filePath) throws Exception {
 
-    List<Document> documents = new ArrayList<>();
+        List<Document> documents = new ArrayList<>();
 
-    var resource = new ClassPathResource(filePath);
+        var resource = new ClassPathResource(filePath);
 
-    try (CSVReader reader = new CSVReader(
-            new InputStreamReader(resource.getInputStream())
-    )) {
-        String[] line;
-        reader.readNext(); // skip header
+        try (CSVReader reader = new CSVReader(
+                new InputStreamReader(resource.getInputStream())
+        )) {
+            String[] line;
+            reader.readNext(); // skip header
 
-        while ((line = reader.readNext()) != null) {
-            String htsCode = line[0];
-            String description = line[1];
+            while ((line = reader.readNext()) != null) {
+                String htsCode = line[0];
+                String description = line[1];
 
-            documents.add(new Document(
-                description,
-                Map.of("source", htsCode)
-            ));
+                documents.add(new Document(
+                    description,
+                    Map.of("source", htsCode)
+                ));
+            }
         }
+
+        int batchSize = 50;
+
+        for (int i = 0; i < documents.size(); i += batchSize) {
+            int end = Math.min(i + batchSize, documents.size());
+            List<Document> batch = documents.subList(i, end);
+
+            vectorStore.write(batch);
+
+            System.out.println("Inserted batch: " + i + " - " + end);
+        }
+
+        System.out.println("Indexed documents: " + documents.size());
     }
-
-    int batchSize = 50;
-
-    for (int i = 0; i < documents.size(); i += batchSize) {
-        int end = Math.min(i + batchSize, documents.size());
-        List<Document> batch = documents.subList(i, end);
-
-        vectorStore.write(batch);
-
-        System.out.println("Inserted batch: " + i + " - " + end);
-    }
-
-    System.out.println("Indexed documents: " + documents.size());
-}
 
     public Flux<String> processQuery(String query) {
 
-        // same logic as before
-        String processed = chatClient.prompt()
+    return Mono.fromCallable(() ->
+            chatClient.prompt()
                 .user(u -> u
                     .text("Extract keywords and translate to English: {q}")
                     .param("q", query)
                 )
                 .call()
-                .content();
+                .content()
+        )
+        .subscribeOn(Schedulers.boundedElastic()) // 👈 move blocking off event loop
+        .flatMap(processed ->
 
-        // retrieval now uses Ollama embeddings automatically
-        List<Document> docs = vectorStore.similaritySearch(processed);
+            Mono.fromCallable(() -> vectorStore.similaritySearch(processed))
+                .subscribeOn(Schedulers.boundedElastic()) // 👈 also blocking
+                .map(docs -> {
 
-        String context = docs.stream()
-        .map(doc -> {
-            String content = doc.getFormattedContent();
-            Object hsCode = doc.getMetadata().get("hs_code"); // or "source"
+                    String context = docs.stream()
+                        .map(doc -> {
+                            String content = doc.getFormattedContent();
+                            Object hsCode = doc.getMetadata().get("hs_code");
 
-            return "HS_CODE: " + hsCode + "\nDESCRIPTION: " + content;
-        })
-        .reduce("", (a, b) -> a + "\n\n" + b);
+                            return "HS_CODE: " + hsCode + "\nDESCRIPTION: " + content;
+                        })
+                        .reduce("", (a, b) -> a + "\n\n" + b);
 
-        return chatClient.prompt()
+                    return new Object[]{processed, context};
+                })
+        )
+        .flatMapMany(tuple -> {
+            String processed = (String) tuple[0];
+            String context = (String) tuple[1];
+
+            return chatClient.prompt()
                 .user(u -> u
                     .text("""
-                    You must return ONLY the HS code from metadata.
+                        You must return ONLY the HS code from metadata.
 
-                    context:
-                    {context}
+                        context:
+                        {context}
 
-                    question:
-                    {q}
-                """)
+                        question:
+                        {q}
+                    """)
                     .param("context", context)
                     .param("q", processed)
                 )
                 .stream()
-                .content();
+                .content(); // ✅ reactive
+        });
     }
 }
