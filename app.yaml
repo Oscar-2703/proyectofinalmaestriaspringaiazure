@@ -1,0 +1,22 @@
+properties:
+  configuration:
+    secrets:
+      - name: mongodb-uri
+        keyVaultUrl: https://kvbackend3002.vault.azure.net/secrets/MONGODB-ATLAS-URI2
+        identity: system
+
+      - name: openai-key
+        keyVaultUrl: https://kvbackend3002.vault.azure.net/secrets/OPENAI-KEY2
+        identity: system
+
+  template:
+    containers:
+      - name: backend
+        image: backendacr1457.azurecr.io/backend:20260424222051
+        env:
+          - name: SPRING_DATA_MONGODB_ATLAS_URI
+            secretRef: mongodb-uri
+          - name: SPRING_AI_AZURE_OPENAI_API_KEY
+            secretRef: openai-key
+          - name: SPRING_AI_AZURE_OPENAI_ENDPOINT
+            value: "https://proyectomaestriaa.openai.azure.com/"

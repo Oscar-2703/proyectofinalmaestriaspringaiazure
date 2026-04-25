@@ -1,40 +1,49 @@
 # =========================
-# KEY VAULT don't work just deploy with values harcoded but don't commit to Git for now!!!
+# CONFIG
 # =========================
 $ErrorActionPreference = "Stop"
 
-# =========================
-# CONFIG
-# =========================
 $RESOURCE_GROUP = "rg-backend"
 $LOCATION = "eastus"
 $KEYVAULT_NAME = "kvbackend3002"
 $ENV_NAME = "env-backend"
 $APP_NAME = "backend"
+$ACR_NAME = "backendacr1457"
+$REPO = "backend"
+
+# Unique tag instead of latest
+$IMAGE_TAG = Get-Date -Format "yyyyMMddHHmmss"
+$IMAGE = "${ACR_NAME}.azurecr.io/${REPO}:${IMAGE_TAG}"
 
 az login
 
 # =========================
-# RESOURCE GROUP
+# RESOURCE GROUP (idempotent)
 # =========================
 az group create --name $RESOURCE_GROUP --location $LOCATION
 
 # =========================
-# ACR
+# ACR (idempotent)
 # =========================
-$ACR_NAME = "backendacr$((Get-Random -Maximum 9999))"
-
-az acr create `
+$acrExists = az acr show `
   --name $ACR_NAME `
   --resource-group $RESOURCE_GROUP `
-  --sku Basic `
-  --admin-enabled false
+  --query name -o tsv 2>$null
+
+if (-not $acrExists) {
+  Write-Host "Creating ACR..."
+  az acr create `
+    --name $ACR_NAME `
+    --resource-group $RESOURCE_GROUP `
+    --sku Basic `
+    --admin-enabled false
+} else {
+  Write-Host "ACR already exists, reusing..."
+}
 
 # =========================
 # BUILD & PUSH IMAGE
 # =========================
-$IMAGE = "$ACR_NAME.azurecr.io/backend:latest"
-
 docker build -t $IMAGE .
 az acr login --name $ACR_NAME
 docker push $IMAGE
@@ -52,16 +61,27 @@ $KV_ID = az keyvault show `
   --query id -o tsv
 
 # =========================
-# CREATE CONTAINER APP (FIRST WITHOUT IMAGE!)
+# CONTAINER APP (idempotent)
 # =========================
-az containerapp create `
+$appExists = az containerapp show `
   --name $APP_NAME `
   --resource-group $RESOURCE_GROUP `
-  --environment $ENV_NAME `
-  --image "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest" `
-  --ingress external `
-  --target-port 80 `
-  --system-assigned
+  --query name -o tsv 2>$null
+
+if (-not $appExists) {
+  Write-Host "Creating Container App..."
+
+  az containerapp create `
+    --name $APP_NAME `
+    --resource-group $RESOURCE_GROUP `
+    --environment $ENV_NAME `
+    --image "mcr.microsoft.com/azuredocs/containerapps-helloworld:latest" `
+    --ingress external `
+    --target-port 80 `
+    --system-assigned
+} else {
+  Write-Host "Container App already exists, updating..."
+}
 
 # =========================
 # GET MANAGED IDENTITY
@@ -71,38 +91,65 @@ $PRINCIPAL_ID = az containerapp show `
   --resource-group $RESOURCE_GROUP `
   --query identity.principalId -o tsv
 
+az role assignment list `
+  --assignee $PRINCIPAL_ID `
+  --scope $KV_ID
+
 # =========================
-# ASSIGN ROLES BEFORE REAL DEPLOY
+# ASSIGN ROLES (idempotent-ish)
 # =========================
 
 # ACR Pull
 az role assignment create `
   --assignee $PRINCIPAL_ID `
   --role "AcrPull" `
-  --scope $ACR_ID
+  --scope $ACR_ID 2>$null
 
 # Key Vault
 az role assignment create `
   --assignee $PRINCIPAL_ID `
   --role "Key Vault Secrets User" `
-  --scope $KV_ID
+  --scope $KV_ID 2>$null
 
-Start-Sleep -Seconds 30
+Start-Sleep -Seconds 120
+
+az containerapp registry set `
+  --name $APP_NAME `
+  --resource-group $RESOURCE_GROUP `
+  --server "$ACR_NAME.azurecr.io" `
+  --identity system
 
 # =========================
 # UPDATE APP WITH REAL IMAGE + ENV VARS
 # =========================
+(Get-Content app.yaml) -replace "TAG", $IMAGE_TAG | Set-Content app.yaml
+
 az containerapp update `
   --name $APP_NAME `
   --resource-group $RESOURCE_GROUP `
-  --image $IMAGE `
-  --set-env-vars `
-    SPRING_DATA_MONGODB_ATLAS_URI='@Microsoft.KeyVault(VaultName=kvbackend3002;SecretName=MONGODB-ATLAS-URI2)' `
-    SPRING_AI_AZURE_OPENAI_API_KEY='@Microsoft.KeyVault(VaultName=kvbackend3002;SecretName=OPENAI-KEY2)' `
-    SPRING_AI_AZURE_OPENAI_ENDPOINT='https://proyectomaestriaa.openai.azure.com/' `
-  --target-port 8080
+  --yaml app.yaml
 
-Write-Host "DEPLOY COMPLETE (FULLY FIXED)"
 # =========================
-# KEY VAULT don't work just deploy with values harcoded but don't commit to Git for now!!!
+# CLEAN OLD IMAGES (KEEP LAST 2)
 # =========================
+Write-Host "🧹 Cleaning old images (keep last 2)..."
+
+az acr login --name $ACR_NAME
+
+$DIGESTS = az acr manifest list-metadata `
+  --registry $ACR_NAME `
+  --name $REPO `
+  --orderby time_desc `
+  --query "[].digest" -o tsv
+
+$TO_DELETE = $DIGESTS | Select-Object -Skip 2
+
+foreach ($DIGEST in $TO_DELETE) {
+  Write-Host "Deleting digest: $DIGEST"
+  az acr repository delete `
+    --name $ACR_NAME `
+    --image "$REPO@$DIGEST" `
+    --yes
+}
+
+Write-Host "✅ DEPLOY COMPLETE (OPTIMIZED)"
